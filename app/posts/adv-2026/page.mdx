@@ -1,0 +1,242 @@
+# 天気図を書いてみよう
+
+この記事は[防災アプリ開発 Advent Calendar 2026](https://adventar.org/calendars/12902)の12日目であろうと思われます。
+
+## 誰？
+あきかきです。[とある団体](https://wedr.jp)の技術関連をすべて網羅してます。おっす。
+あんまり表には出たことないかな・・・。ずっとNext.jsとかHonoとか、最近はWorkersとかをいじったり、推し活したり・・・。
+
+初参加といい、こういう記事に慣れていないといい、かなり日本語の語彙力もなかったりしているので醜い部分があるかもしれません。
+ゆるしてください。
+
+## なにするの？
+タイトルの通り、天気図を描画してみます。
+データ元は[dmdata.jpさん](https://dmdata.jp)の気象データを使います。（いつもありがとうございます）
+
+完成図はこんな感じになるかな：
+![image](https://delivery.akikaki.net/pic1.png)
+
+## まずどういうデータが来るの？
+[スキーマを見ましょう](https://dmdata.jp/docs/reference/conversion/json/schema/forecast-weathermap)。地上２４時間予想図をもとにまずは作成してみますよ。
+今回使うのは`weathermap`の方かな。
+
+どうやら`実況`・`予報`の２区分があるらしいです。
+地上実況図なら`実況`、ｎ時間予報図なら`予報`に変わると思う。詳しい内容は`items`にあるらしいので、もっともっと深く見てみましょう。
+
+### その1 - 等圧線の描画
+天気図の一番それっぽい部分、「等圧線」ですね。
+
+データにはどうやら`line`とかいう`[number, number][]`型の緯度経度データがたくさん入っていそうです。
+今回使うのは`Maplibre GL JS`なので、こんな感じのやつを作ってあげましょう。
+
+~~ポイント：ほんとはTypeScript激推しエンジニア（笑）なのでTypeScriptで書きたいんですけど
+元々の地図描画プログラムにそういったビルド環境を構築するのがめんどくさいのでJSDocで頑張ってます。~~
+
+```js
+/**
+ * @param {number[][]} points
+ * @param {string} type
+ * @param {number} pressureValue
+ * @returns
+ */
+function createLineString(points, type, pressureValue) {
+	return {
+		type: "Feature",
+		geometry: {
+			type: "LineString",
+			coordinates: flipLatLng(points),
+		},
+		properties: {
+			type: type,
+			pressure: pressureValue,
+		},
+	};
+}
+```
+
+なお、`MapLibre GL JS`は`Leaflet`と違って緯度経度を**経度緯度**で受け取ります。なので、こんなコードも作ってあげましょう。
+
+```js
+/**
+* @param {number[][]} points
+*/
+function flipLatLng(points) {
+	let prevLon = null;
+
+	return points.map(([lat, rawLon]) => {
+		let lon = rawLon;
+
+		if (prevLon !== null) {
+			while (lon - prevLon > 180) lon -= 360;
+			while (lon - prevLon < -180) lon += 360;
+		}
+
+		prevLon = lon;
+		return [lon, lat];
+	});
+}
+```
+
+ちなみに、なんだか怪しいコードが入っていますね。普通にフリップするだけなら
+```js
+return points.map(([ lat, lon ]) => [ lon, lat ])
+```
+だけでもいいはずです。
+
+その理由は、アジア太平洋の広範囲の描画をする天気図データが来ると日付変更線を超えたデータがやってきます。
+その場合は緯度経度がマイナスになったりしてしまうので、こんな感じの描画になります。
+![image](https://delivery.akikaki.net/pic2.png)
+
+それを防ぐため、マイナスだったり180度を超えたデータが来たら一度360度分を引いたり足したりして、緯度経度データがぶっ飛ばないようにする必要があったんですね。
+
+### その2 - 前線の描画
+線関係で攻めましょう。なら次は前線データです。
+前線には以下の種類があります。中学理科で学んだ内容ですね。筆者はこれを作るまで忘れていました。
+- 温暖前線
+- 寒冷前線
+- 閉塞前線
+- 停滞前線
+
+まずは前線のテクスチャをChatGPTにSVGで作ってもらいます。（別に自分で作ってもいいです）
+
+![寒冷前線のテクスチャ](https://delivery.akikaki.net/cold_triangle.png)
+
+例としてこれは寒冷前線を形作るテクスチャですね。線自体はGeoJSONで描画しちゃうので、特徴的な図形部分だけを画像描画します。
+
+```js
+/**
+ * @param {string} type
+ * @param {number[][]} points
+*/
+function createFrontSymbolFeatures(points, type) {
+	const line = {
+		type: "Feature",
+		geometry: {
+			type: "LineString",
+			coordinates: points,
+		},
+		properties: {},
+	};
+
+	const features = [];
+	const totalLength = turf.length(line, { units: "kilometers" });
+
+	// 記号の間隔
+	const spacing = 140; // km くらいから試す
+	// 線の始点・終点すぐは避ける
+	const startOffset = 40;
+
+	let index = 0;
+
+	for (let d = startOffset; d < totalLength - startOffset; d += spacing) {
+		const pt = turf.along(line, d, { units: "kilometers" });
+
+		const prev = turf.along(line, Math.max(0, d - 5), {
+			units: "kilometers",
+		});
+		const next = turf.along(line, Math.min(totalLength, d + 5), {
+			units: "kilometers",
+		});
+
+		const rotation = turf.bearing(prev, next) - 90;
+
+		let icon = null;
+
+		if (type === "温暖前線") {
+			icon = "warm-front-symbol";
+		} else if (type === "寒冷前線") {
+			icon = "cold-front-symbol";
+		} else if (type === "閉塞前線") {
+			icon =
+				index % 2 === 0
+					? "occluded-front-symbol"
+					: "occluded-front-symbol2";
+		} else if (type === "停滞前線") {
+			icon =
+				index % 2 === 0
+					? "stationary-red-symbol"
+					: "stationary-blue-symbol";
+		}
+
+		if (icon) {
+			features.push({
+				type: "Feature",
+				geometry: pt.geometry,
+				properties: {
+					type,
+					icon,
+					rotation,
+					index,
+				},
+			});
+		}
+
+		index++;
+	}
+
+	return features;
+}
+```
+
+とまぁ、これはChatGPTに丸投げしたようなコードになっちゃうんですけど。一応解説をば。
+`turf`という便利なライブラリで、まずは前線全体の長さを取得します。
+そこから`開始位置オフセット`だけを追加し、`記号を離す距離分`だけ追加しながら`前線全体の長さ - 開始位置オフセット`まで`for`文をまわします。
+
+もちろん前線はまっすぐではなく曲がりくねっているので、
+
+```js
+		const prev = turf.along(line, Math.max(0, d - 5), {
+			units: "kilometers",
+		});
+		const next = turf.along(line, Math.min(totalLength, d + 5), {
+			units: "kilometers",
+		});
+
+		const rotation = turf.bearing(prev, next) - 90;
+```
+
+これで前後の線の位置を取得し、回転率を計算しておきます。するとなんということでしょう、前線が描画できたではありませんか。
+
+## その3 - 低気圧・高気圧の描画
+
+これは簡単です。`kind.coordinate`に中心の座標が入っているので、それをもとにGeoJSONを作るだけですね。
+アイコンの設定があれば`type`を三項演算子かなんかで分岐させてあげましょう。
+
+```js
+{
+    type: "Feature",
+    geometry: {
+        type: "Point",
+        coordinates: center,
+    },
+    properties: {
+        type: item.type,
+        icon: item.type == "高気圧" ? "high" : "low",
+        rotation: 0,    
+        pressure: kind.pressure
+            ? kind.pressure.value
+            : null,
+        },
+    }
+```
+
+## その4 - 台風とか、温暖・熱帯低気圧
+
+天気図は位置と気圧さえわかれば十分なので、高気圧・低気圧と同じノリで書きます。ほぼ変わらないので省略です。
+
+## あとは・・？
+あとは👆のGeoJSONデータたちが正しく描画できるように`MapLibre GL JS`のLayer設定を頑張りましょう。
+`MapLibre GL JS`は`properties`を取得して条件を分岐できるみたいなこともできるので、いろいろ調べていい感じにするといいかも・・？？
+
+## 完成
+
+たぶんいい感じに設定が終わると、完成予想と同じような天気図が生成されます。
+
+## おわりに
+
+最後の方めちゃくちゃ適当になっちゃってすごく申し訳ないです。ほんとは天気図描画じゃなくて[とある団体](https://wedr.jp)の**情報配信を支える技術基盤**について語りつくそうかと思ってたんですが、おもったより話せるようなことがなくてこうなっちゃいました。
+最近は寒くなってきましたね。是非皆さんもお体にはお気をつけて、よき年末を過ごしましょう・・・。
+素敵な枠を作成していただいたこんぽさんへの感謝も忘れずに・・・。
+
+次の記事は[EBIさんの「割れ残りのシミュレーション」](https://adventar.org/calendars/12902)です。
+それではまたいつか・・・
