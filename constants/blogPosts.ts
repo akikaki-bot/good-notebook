@@ -37,12 +37,11 @@ export const blogPosts: Posts[] = [
     link: "/posts/change-to-daisy-ui",
     date: "2026-03-20",
   },
-  /*
+
   {
     title: "防災アドベントカレンダー2026",
     description: "防災アドベントカレンダー2026に参加したときのお話",
     link: "/posts/adv-2026",
     date: "2026-12-12",
   },
-  */
 ];
